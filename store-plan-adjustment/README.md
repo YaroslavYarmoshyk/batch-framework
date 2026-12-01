@@ -91,7 +91,11 @@ carries an `amount`.
 
 A row dated inside `[START_DATE, END_DATE]` is invalid if its store is missing or not found among
 stores open as of `START_DATE`, its `time_ranges` is missing or has any invalid range, or its
-`amount` is not a number. A row with a missing or invalid date is invalid too, since its month can't
+`amount` is not a number. An `amount` row is also invalid when the **sum of all amounts** for its
+store and date exceeds the store's **СДП** (average daily sales) for that date's month: the month's
+turnover from `transactions` divided by the number of days that had sales. Every amount row of that
+store/date is reported. A store with no sales in that month has a СДП of 0, so any positive amount
+for it is invalid; leave `amount` blank to let the algorithm estimate the loss instead. A row with a missing or invalid date is invalid too, since its month can't
 be determined. Rows dated outside the range are not checked, and completely empty rows are ignored.
 
 If there are any, the job writes all of them to `invalid-adjustments.xlsx` — row number, the row's
@@ -120,7 +124,8 @@ unchanged:
 - **Null/zero plan turnover** ⇒ adjusted `= actual sales − amount`.
 - **`amount` present** ⇒ the row's window skips share/actual-sales estimation entirely; the
   store/date's total amount is split across its categories in proportion to plan turnover (equally
-  if that total is zero). An unparseable `amount` cell is an invalid row and stops the job.
+  if that total is zero). An unparseable `amount` cell is an invalid row and stops the job, and so
+  is a store/date whose total amount exceeds the month's СДП.
 
 ## Build & run
 
@@ -138,8 +143,8 @@ gradle :store-plan-adjustment:bootRun
 ```
 
 Unit tests cover the time-range parser (`TimeSlotParserTest`), the adjustment/allocation formulas
-(`PlanAdjustmentServiceTest`), and input-file merging including the `amount` column
-(`AdjustmentFileServiceTest`) — none need a database.
+(`PlanAdjustmentServiceTest`), and input-file merging and validation, including the `amount` column
+and its СДП limit (`AdjustmentFileServiceTest`) — none need a database.
 
 > The repository's Gradle wrapper jar is empty, so the `gradle` commands above use a system Gradle
 > 9.3.1 install. Run `gradle wrapper --gradle-version 9.3.1` to restore `./gradlew`.

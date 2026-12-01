@@ -7,7 +7,9 @@ import com.etake.storeplanadjustment.model.AdjustmentRequest;
 import com.etake.storeplanadjustment.model.InputColumn;
 import com.etake.storeplanadjustment.model.InvalidRowColumn;
 import com.etake.storeplanadjustment.model.NamedRef;
+import com.etake.storeplanadjustment.model.StoreMonthSales;
 import com.etake.storeplanadjustment.repository.LocationRepository;
+import com.etake.storeplanadjustment.repository.StoreSalesRepository;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
@@ -27,6 +29,7 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.List;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -37,11 +40,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AdjustmentFileServiceTest {
     private static final String UNKNOWN_STORE = "Unknown Store";
+    private static final BigDecimal DEFAULT_AVERAGE_DAILY_SALES = new BigDecimal("1000000");
 
     @TempDir
     Path tempDir;
 
     private final TimeSlotParser timeSlotParser = new TimeSlotParser();
+
+    /** СДП per store id for June 2026; a store not listed gets {@link #DEFAULT_AVERAGE_DAILY_SALES}, a null value means no sales. */
+    private final Map<String, BigDecimal> averageDailySales = new HashMap<>();
 
     @Test
     void amountRowAndAlgorithmRowForSameStoreDateMergeIntoOneRequest() throws IOException {
@@ -247,12 +254,62 @@ class AdjustmentFileServiceTest {
         assertFalse(Files.exists(reportPath()));
     }
 
+    @Test
+    void amountWithinAverageDailySalesIsAccepted() throws IOException {
+        averageDailySales.put("id-Store A", new BigDecimal("300"));
+        final File file = writeWorkbook(
+                row("10:00-11:00", "100"),
+                row("19:00-20:00", "200"));
+
+        final List<AdjustmentRequest> requests = readAdjustments(file);
+
+        assertEquals(0, requests.getFirst().amount().compareTo(new BigDecimal("300")));
+        assertFalse(Files.exists(reportPath()));
+    }
+
+    @Test
+    void summedAmountAboveAverageDailySalesReportsEveryAmountRowOfThatStoreDate() throws IOException {
+        averageDailySales.put("id-Store A", new BigDecimal("250"));
+        final File file = writeWorkbook(
+                row("10:00-11:00", "100"),
+                row("12:00-13:00", null),
+                row("19:00-20:00", "200"));
+
+        assertThrows(IllegalStateException.class, () -> readAdjustments(file));
+
+        final List<List<String>> report = readReport();
+        assertEquals(List.of("2", "4"), report.stream().map(List::getFirst).toList());
+        assertTrue(reason(report.getFirst()).contains(
+                "Сума коригувань магазину на 10.06.2026 (300.00) перевищує СДП за 06.2026 (250.00)"));
+    }
+
+    @Test
+    void anyAmountForAStoreWithNoSalesThatMonthIsReported() throws IOException {
+        averageDailySales.put("id-Store A", null);
+        final File file = writeWorkbook(
+                row("all day", "1"));
+
+        assertThrows(IllegalStateException.class, () -> readAdjustments(file));
+
+        assertTrue(reason(readReport().getFirst()).contains("у магазину немає продажів за 06.2026"));
+    }
+
+    @Test
+    void storeWithNoSalesThatMonthIsStillAdjustedByTheAlgorithm() throws IOException {
+        averageDailySales.put("id-Store A", null);
+        final File file = writeWorkbook(
+                row("all day", null));
+
+        assertEquals(1, readAdjustments(file).size());
+    }
+
     private List<AdjustmentRequest> readAdjustments(final File file) {
         final SystemConfigurationProperties properties = new SystemConfigurationProperties(
                 new DateRange(LocalDate.of(2026, 6, 1), LocalDate.of(2026, 6, 30)),
                 new Resources(file.getAbsolutePath(), null, reportPath().toString()),
                 Map.of(InputColumn.STORE, 0, InputColumn.DATE, 1, InputColumn.TIME_RANGES, 2, InputColumn.AMOUNT, 3));
-        return new AdjustmentFileService(properties, timeSlotParser, new InvalidRowsReportService(properties), new FakeLocationRepository())
+        return new AdjustmentFileService(properties, timeSlotParser, new InvalidRowsReportService(properties),
+                new FakeLocationRepository(), new FakeStoreSalesRepository())
                 .readAdjustments();
     }
 
@@ -267,6 +324,23 @@ class AdjustmentFileServiceTest {
             return storeNames.stream()
                     .filter(name -> !name.equals(UNKNOWN_STORE))
                     .map(name -> new NamedRef("id-" + name, name))
+                    .toList();
+        }
+    }
+
+    /** One June 2026 row per store, from {@link #averageDailySales}. */
+    private final class FakeStoreSalesRepository extends StoreSalesRepository {
+        private FakeStoreSalesRepository() {
+            super(null);
+        }
+
+        @Override
+        public List<StoreMonthSales> findAverageDailySales(final Collection<String> storeIds,
+                                                           final LocalDate fromDate,
+                                                           final LocalDate toDateExclusive) {
+            return storeIds.stream()
+                    .filter(id -> !averageDailySales.containsKey(id) || averageDailySales.get(id) != null)
+                    .map(id -> new StoreMonthSales(id, 2026, 6, averageDailySales.getOrDefault(id, DEFAULT_AVERAGE_DAILY_SALES)))
                     .toList();
         }
     }
