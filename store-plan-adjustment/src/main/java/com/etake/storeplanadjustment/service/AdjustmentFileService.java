@@ -5,7 +5,9 @@ import com.etake.storeplanadjustment.model.AdjustmentRequest;
 import com.etake.storeplanadjustment.model.InputColumn;
 import com.etake.storeplanadjustment.model.InvalidAdjustmentRow;
 import com.etake.storeplanadjustment.model.NamedRef;
+import com.etake.storeplanadjustment.model.StoreMonthSales;
 import com.etake.storeplanadjustment.repository.LocationRepository;
+import com.etake.storeplanadjustment.repository.StoreSalesRepository;
 import com.etake.storeplanadjustment.utils.ResourcePaths;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -24,12 +26,14 @@ import java.io.InputStream;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
 import java.time.format.ResolverStyle;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -47,6 +51,11 @@ import java.util.stream.Collectors;
  * {@link InvalidRowsReportService}) and an exception fails the job, so a plan is never adjusted from
  * a partly read file. A row with no readable date can't be placed outside the range, so it counts as
  * invalid too; a completely empty row is ignored.
+ *
+ * <p>The total {@code amount} declared for a store/date may not exceed the store's average daily
+ * sales (СДП) for that date's month (see {@link StoreSalesRepository#findAverageDailySales}); every
+ * amount row of a store/date over that limit is invalid. A store with no sales in that month has
+ * a СДП of {@code 0}, so any positive amount for it is invalid.
  */
 @Slf4j
 @Service
@@ -55,11 +64,13 @@ public class AdjustmentFileService {
     // Strict, so an impossible date like 31.02.2026 is rejected rather than moved to 28.02.2026.
     private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("dd.MM.uuuu")
             .withResolverStyle(ResolverStyle.STRICT);
+    private static final DateTimeFormatter MONTH_FORMAT = DateTimeFormatter.ofPattern("MM.uuuu");
 
     private final SystemConfigurationProperties properties;
     private final TimeSlotParser timeSlotParser;
     private final InvalidRowsReportService invalidRowsReportService;
     private final LocationRepository locationRepository;
+    private final StoreSalesRepository storeSalesRepository;
     private final DataFormatter cellFormatter = new DataFormatter();
 
     public List<AdjustmentRequest> readAdjustments() {
@@ -127,6 +138,7 @@ public class AdjustmentFileService {
                         .formatted(row.storeName(), fromDate.format(DATE_FORMAT)));
             }
         }
+        validateAmountsAgainstAverageDailySales(rows, storeNameToId);
 
         final List<InvalidAdjustmentRow> invalidRows = rows.stream()
                 .filter(row -> !row.errors().isEmpty())
@@ -170,6 +182,56 @@ public class AdjustmentFileService {
             }
         }
         return nameToId;
+    }
+
+    /**
+     * Marks every amount row of a store/date whose summed amount exceeds the store's СДП for that
+     * date's month. Only rows with a readable date, a number in {@code amount}, and a resolved store
+     * can be checked; the rest are already invalid for those reasons.
+     */
+    private void validateAmountsAgainstAverageDailySales(final List<ParsedRow> rows,
+                                                         final Map<String, String> storeNameToId) {
+        final Map<StoreDate, List<ParsedRow>> amountRows = new LinkedHashMap<>();
+        for (final ParsedRow row : rows) {
+            if (row.amount() != null && row.date() != null && storeNameToId.containsKey(row.storeName())) {
+                amountRows.computeIfAbsent(new StoreDate(row.storeName(), row.date()), _ -> new ArrayList<>()).add(row);
+            }
+        }
+        if (amountRows.isEmpty()) {
+            return;
+        }
+
+        final Set<String> storeIds = amountRows.keySet().stream()
+                .map(storeDate -> storeNameToId.get(storeDate.storeName()))
+                .collect(Collectors.toSet());
+        final LocalDate firstDate = amountRows.keySet().stream().map(StoreDate::date).min(LocalDate::compareTo).orElseThrow();
+        final LocalDate lastDate = amountRows.keySet().stream().map(StoreDate::date).max(LocalDate::compareTo).orElseThrow();
+        final Map<StoreMonth, BigDecimal> averageDailySales = storeSalesRepository
+                .findAverageDailySales(storeIds, firstDate.withDayOfMonth(1), lastDate.withDayOfMonth(1).plusMonths(1))
+                .stream()
+                .collect(Collectors.toMap(
+                        sales -> new StoreMonth(sales.storeId(), YearMonth.of(sales.year(), sales.month())),
+                        StoreMonthSales::averageDailySales,
+                        (a, _) -> a));
+
+        amountRows.forEach((storeDate, group) -> {
+            final BigDecimal total = group.stream().map(ParsedRow::amount).reduce(BigDecimal.ZERO, BigDecimal::add);
+            final YearMonth month = YearMonth.from(storeDate.date());
+            final BigDecimal limit = averageDailySales.get(new StoreMonth(storeNameToId.get(storeDate.storeName()), month));
+            if (total.compareTo(limit == null ? BigDecimal.ZERO : limit) <= 0) {
+                return;
+            }
+            final String what = "Сума коригувань магазину на %s (%s) перевищує СДП".formatted(
+                    storeDate.date().format(DATE_FORMAT), formatMoney(total));
+            final String message = limit == null
+                    ? "%s: у магазину немає продажів за %s".formatted(what, month.format(MONTH_FORMAT))
+                    : "%s за %s (%s)".formatted(what, month.format(MONTH_FORMAT), formatMoney(limit));
+            group.forEach(row -> row.errors().add(message));
+        });
+    }
+
+    private static String formatMoney(final BigDecimal value) {
+        return String.format(Locale.ROOT, "%.2f", value);
     }
 
     private static boolean isWithinRange(final LocalDate date, final LocalDate fromDate, final LocalDate toDate) {
@@ -253,6 +315,9 @@ public class AdjustmentFileService {
     }
 
     private record StoreDate(String storeName, LocalDate date) {
+    }
+
+    private record StoreMonth(String storeId, YearMonth month) {
     }
 
     private static final class Accumulator {
